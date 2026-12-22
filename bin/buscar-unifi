@@ -1,0 +1,1156 @@
+#!/usr/bin/env python3
+"""
+buscar-unifi: Herramienta CLI en modo escucha para detectar e identificar
+Access Points Ubiquiti UniFi conectados directamente al puerto Ethernet (LAN)
+del PC, mostrando MAC, IP, VLAN, modelo y si está formateado (de fábrica) o no.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import os
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Set, Tuple
+
+__version__ = "1.0.0"
+
+# ---------------------------------------------------------------------------
+# Colores ANSI
+# ---------------------------------------------------------------------------
+USE_COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+
+def c(text: str, code: str) -> str:
+    if not USE_COLOR:
+        return text
+    return f"\033[{code}m{text}\033[0m"
+
+
+BOLD = "1"
+DIM = "2"
+RED = "31"
+GREEN = "32"
+YELLOW = "33"
+BLUE = "34"
+MAGENTA = "35"
+CYAN = "36"
+WHITE = "37"
+BG_GREEN = "42;30;1"
+BG_RED = "41;37;1"
+BG_YELLOW = "43;30;1"
+BG_CYAN = "46;30;1"
+
+# ---------------------------------------------------------------------------
+# OUIs de Ubiquiti (respaldo adicional además de /usr/share/nmap/nmap-mac-prefixes)
+# ---------------------------------------------------------------------------
+UBIQUITI_OUIS_EXTRA: Set[str] = {
+    "00156D", "002722", "0418D6", "0CEA14", "18E829", "1C0B8B", "1C6A1B",
+    "245A4C", "24A43C", "28704E", "44D9E7", "58D61F", "602232", "687251",
+    "68D79A", "6C63F8", "70A741", "7483C2", "74ACB9", "784558", "788A20",
+    "802AA8", "847848", "90610C", "942A6F", "9C05D6", "AC8BA9", "B4FBE4",
+    "CC9070", "D021F9", "D8B370", "DC9FDB", "E063DA", "E43883", "F09FC2",
+    "F492BF", "FCECDA", "1C22E2", "744CA1", "28F076", "E458E7", "8C3BAD",
+}
+
+NMAP_OUI_PATHS = [
+    Path("/usr/share/nmap/nmap-mac-prefixes"),
+    Path("/usr/share/wireshark/manuf"),
+]
+
+# Campos a extraer de tshark (en orden exacto)
+TSHARK_FIELDS = [
+    "frame.time_epoch",
+    "eth.src",
+    "eth.type",
+    "vlan.id",
+    "arp.src.hw_mac",
+    "arp.src.proto_ipv4",
+    "arp.dst.proto_ipv4",
+    "ip.src",
+    "ip.dst",
+    "ipv6.src",
+    "udp.srcport",
+    "udp.dstport",
+    "dhcp.option.requested_ip_address",
+    "dhcp.option.hostname",
+    "dhcp.option.vendor_class_id",
+    "dns.qry.name",
+    "lldp.tlv.system.name",
+    "lldp.tlv.system.desc",
+    "lldp.mgn.addr.ip4",
+    "ubdp.mac",
+    "ubdp.ip",
+    "ubdp.hostname",
+    "ubdp.model",
+    "ubdp.product",
+    "ubdp.firmware",
+    "ubdp.firmware_full",
+    "ubdp.default",
+    "ubdp.dhcp_client",
+    "ubdp.uptime",
+    "ubdp.ssid",
+    "udp.payload",
+]
+
+
+def print_info() -> None:
+    """Muestra la guía completa de funciones especiales, protocolos y uso."""
+    sep = "─" * 74
+    print(c(f"┌{sep}┐", CYAN))
+    print(c(f"│{f'  BUSCAR UNIFI v{__version__} — Guía de Funciones y Opciones  '.center(len(sep))}│", f"{CYAN};{BOLD}"))
+    print(c(f"└{sep}┘", CYAN))
+    print()
+    print(c("¿QUÉ HACE ESTA HERRAMIENTA?", f"{BOLD};{WHITE}"))
+    print("  Escucha en vivo tu puerto Ethernet (LAN) a nivel de capa 2 para identificar")
+    print("  cualquier Access Point Ubiquiti UniFi conectado directo al PC (sin necesitar")
+    print("  servidor DHCP ni configurar IP manual en tu tarjeta de red).")
+    print()
+    print(c("COMANDOS Y OPCIONES ESPECIALES:", f"{BOLD};{CYAN}"))
+    opts = [
+        ("buscar unifi", "Modo escucha continua en vivo hasta que presiones Ctrl+C."),
+        ("buscar unifi --once", "Se detiene automáticamente apenas detecta MAC + IP del AP. (Alias: -1, --salir)"),
+        ("buscar unifi -i <nic>", "Escucha una interfaz específica (ej. adaptador USB-Ethernet enx...)."),
+        ("buscar unifi --listar", "Muestra tus interfaces Ethernet y si tienen enlace físico. (Alias: -l)"),
+        ("buscar unifi --sin-sonido", "Desactiva el pitido de alerta cuando encuentra un AP o IP. (Alias: --no-bell)"),
+        ("buscar unifi --info", "Muestra esta guía completa de funciones especiales."),
+        ("buscar unifi --version", "Muestra la versión instalada. (Alias: -V)"),
+        ("buscar unifi --help", "Muestra la ayuda rápida de argumentos. (Alias: -h)"),
+    ]
+    for cmd_txt, desc in opts:
+        print(f"  {c(cmd_txt.ljust(27), f'{GREEN};{BOLD}')} {desc}")
+    print()
+    print(c("DETECCIÓN AUTOMÁTICA (PROTOCOLOS INTEGRADOS):", f"{BOLD};{CYAN}"))
+    print(f"  {c('•', CYAN)} {c('UBDP (UDP 10001):', BOLD)} escucha pasiva + sondas activas v1/v2 → extrae IP, MAC,")
+    print("    modelo, nombre, firmware, uptime y bandera real de fábrica (default).")
+    print(f"  {c('•', CYAN)} {c('ARP:', BOLD)} detecta IP estática/previa (ej. 172.x.x.x), fallback 192.168.1.20")
+    print("    y el gateway que está buscando el AP.")
+    print(f"  {c('•', CYAN)} {c('DHCP:', BOLD)} detecta el arranque del AP y si solicita una IP previa.")
+    print(f"  {c('•', CYAN)} {c('VLAN 802.1Q:', BOLD)} detecta tráfico etiquetado con VLAN de gestión.")
+    print(f"  {c('•', CYAN)} {c('LLDP / DNS / IPv4 / IPv6:', BOLD)} captura datos extra e identifica fabricante")
+    print("    Ubiquiti por OUI incluso antes de que el AP anuncie su IPv4.")
+    print(f"  {c('•', CYAN)} {c('Monitor de enlace físico:', BOLD)} avisa en vivo si el cable/PoE está caído o activo")
+    print("    (y velocidad negociada: 100Mb/s o 1000Mb/s).")
+    print()
+    print(c("CÓMO INTERPRETAR EL ESTADO DEL AP:", f"{BOLD};{CYAN}"))
+    print(f"  {c(' FORMATEADO / DE FÁBRICA ', BG_GREEN)}  IP 192.168.1.20 sin VLAN y/o UBDP confirma default=true.")
+    print(f"  {c(' NO FORMATEADO ', BG_RED)}            IP distinta (172.x, 10.x, etc.), VLAN 802.1Q o UBDP default=false.")
+    print(f"  {c(' ESPERANDO IP... ', BG_YELLOW)}          MAC detectada al arrancar; de fábrica toma 192.168.1.20 en ~30-60s.")
+    print()
+    print(c("CONEXIÓN DIRECTA RECOMENDADA:", f"{BOLD};{CYAN}"))
+    print("  PC (Ethernet) ◄─── puerto LAN [Inyector PoE] puerto POE ───► AP UniFi")
+    print()
+
+
+def load_oui_db() -> Dict[str, str]:
+    db: Dict[str, str] = {}
+    nmap_file = NMAP_OUI_PATHS[0]
+    if nmap_file.is_file():
+        try:
+            with nmap_file.open("r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    parts = line.split(None, 1)
+                    if len(parts) == 2 and len(parts[0]) == 6:
+                        db[parts[0].upper()] = parts[1].strip()
+        except OSError:
+            pass
+    for oui in UBIQUITI_OUIS_EXTRA:
+        db.setdefault(oui, "Ubiquiti Networks")
+    return db
+
+
+def normalize_mac(mac: str) -> Optional[str]:
+    if not mac:
+        return None
+    mac = mac.strip().lower().replace("-", ":")
+    parts = mac.split(":")
+    if len(parts) != 6:
+        return None
+    try:
+        vals = [int(p, 16) for p in parts]
+    except ValueError:
+        return None
+    if all(v == 0 for v in vals) or all(v == 0xFF for v in vals):
+        return None
+    # Ignorar MAC multicast (bit I/G = 1 en primer octeto)
+    if vals[0] & 0x01:
+        return None
+    return ":".join(f"{v:02x}" for v in vals)
+
+
+def is_usable_ipv4(ip_str: str) -> bool:
+    if not ip_str:
+        return False
+    try:
+        ip = ipaddress.IPv4Address(ip_str.strip())
+    except ValueError:
+        return False
+    if ip.is_unspecified or ip.is_loopback or ip.is_multicast:
+        return False
+    if str(ip) == "255.255.255.255":
+        return False
+    return True
+
+
+def format_uptime(seconds: int) -> str:
+    if seconds < 0:
+        return "?"
+    days, rem = divmod(seconds, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins, secs = divmod(rem, 60)
+    if days > 0:
+        return f"{days}d {hours}h {mins}m"
+    if hours > 0:
+        return f"{hours}h {mins}m {secs}s"
+    if mins > 0:
+        return f"{mins}m {secs}s"
+    return f"{secs}s"
+
+
+def parse_ubdp_raw_tlv(hex_payload: str) -> Dict[str, object]:
+    """Parser de respaldo para paquetes Ubiquiti Discovery v1/v2 (UDP 10001)."""
+    result: Dict[str, object] = {}
+    if not hex_payload:
+        return result
+    hex_clean = hex_payload.replace(":", "").strip()
+    try:
+        data = bytes.fromhex(hex_clean)
+    except ValueError:
+        return result
+    if len(data) < 4:
+        return result
+    version = data[0]
+    if version not in (1, 2):
+        return result
+    payload_len = struct.unpack("!H", data[2:4])[0]
+    offset = 4
+    end = min(len(data), 4 + payload_len)
+
+    ips: List[str] = []
+    macs: List[str] = []
+
+    while offset + 3 <= end:
+        tlv_type = data[offset]
+        tlv_len = struct.unpack("!H", data[offset + 1 : offset + 3])[0]
+        offset += 3
+        if offset + tlv_len > end:
+            break
+        val = data[offset : offset + tlv_len]
+        offset += tlv_len
+
+        if tlv_type == 0x01 and tlv_len == 6:
+            mac = ":".join(f"{b:02x}" for b in val)
+            macs.append(mac)
+        elif tlv_type == 0x02 and tlv_len == 10:
+            mac = ":".join(f"{b:02x}" for b in val[:6])
+            ip = ".".join(str(b) for b in val[6:10])
+            macs.append(mac)
+            if is_usable_ipv4(ip) and ip not in ips:
+                ips.append(ip)
+        elif tlv_type == 0x03:
+            result["firmware_full"] = val.decode("utf-8", errors="ignore").strip("\x00 ")
+        elif tlv_type == 0x0A and tlv_len == 4:
+            result["uptime"] = struct.unpack("!I", val)[0]
+        elif tlv_type == 0x0B:
+            result["hostname"] = val.decode("utf-8", errors="ignore").strip("\x00 ")
+        elif tlv_type == 0x0C:
+            result["model_short"] = val.decode("utf-8", errors="ignore").strip("\x00 ")
+        elif tlv_type == 0x0D:
+            result["ssid"] = val.decode("utf-8", errors="ignore").strip("\x00 ")
+        elif tlv_type == 0x14:
+            result["model_full"] = val.decode("utf-8", errors="ignore").strip("\x00 ")
+        elif tlv_type == 0x16:
+            result["firmware_short"] = val.decode("utf-8", errors="ignore").strip("\x00 ")
+        elif tlv_type == 0x17 and tlv_len == 1:
+            result["default"] = val[0] != 0
+        elif tlv_type == 0x19 and tlv_len == 1:
+            result["dhcp_client"] = val[0] != 0
+
+    if macs:
+        result["macs"] = macs
+    if ips:
+        result["ips"] = ips
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Detección de interfaces de red
+# ---------------------------------------------------------------------------
+VIRTUAL_PREFIXES = (
+    "lo", "docker", "virbr", "veth", "br-", "tun", "tap", "wg",
+    "tailscale", "podman", "cni", "flannel", "vmnet", "vboxnet",
+)
+
+
+def read_sys_str(path: Path) -> Optional[str]:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+
+
+def is_wireless(iface: str) -> bool:
+    base = Path("/sys/class/net") / iface
+    return (base / "wireless").exists() or (base / "phy80211").exists()
+
+
+def list_wired_interfaces() -> List[str]:
+    net_dir = Path("/sys/class/net")
+    if not net_dir.is_dir():
+        return []
+    wired: List[str] = []
+    for entry in sorted(net_dir.iterdir()):
+        name = entry.name
+        if any(name.startswith(p) for p in VIRTUAL_PREFIXES):
+            continue
+        if is_wireless(name):
+            continue
+        # Verificar que sea tipo Ethernet (type == 1)
+        if read_sys_str(entry / "type") != "1":
+            continue
+        wired.append(name)
+    return wired
+
+
+def get_interface_mac(iface: str) -> Optional[str]:
+    raw = read_sys_str(Path("/sys/class/net") / iface / "address")
+    return normalize_mac(raw) if raw else None
+
+
+def get_interface_link_info(iface: str) -> Dict[str, object]:
+    base = Path("/sys/class/net") / iface
+    operstate = read_sys_str(base / "operstate") or "unknown"
+    carrier_str = read_sys_str(base / "carrier")
+    carrier = carrier_str == "1"
+    speed_str = read_sys_str(base / "speed")
+    duplex = read_sys_str(base / "duplex")
+    flags_str = read_sys_str(base / "flags")
+    admin_up = True
+    if flags_str:
+        try:
+            admin_up = bool(int(flags_str, 16) & 0x1)
+        except ValueError:
+            pass
+
+    speed_label = ""
+    if carrier and speed_str and speed_str.isdigit() and int(speed_str) > 0:
+        speed_label = f"{speed_str}Mb/s"
+        if duplex and duplex != "unknown":
+            speed_label += f" {duplex.capitalize()}"
+
+    return {
+        "exists": base.exists(),
+        "operstate": operstate,
+        "carrier": carrier,
+        "admin_up": admin_up,
+        "speed_label": speed_label,
+    }
+
+
+def auto_select_interface() -> Optional[str]:
+    wired = list_wired_interfaces()
+    if not wired:
+        return None
+    # Preferir la interfaz cableada que tenga enlace físico activo (carrier == 1)
+    for iface in wired:
+        if get_interface_link_info(iface)["carrier"]:
+            return iface
+    return wired[0]
+
+
+# ---------------------------------------------------------------------------
+# Modelo de dispositivo detectado
+# ---------------------------------------------------------------------------
+@dataclass
+class DetectedDevice:
+    mac: str
+    vendor: str = "Desconocido"
+    is_ubiquiti: bool = False
+    ips: List[str] = field(default_factory=list)
+    ip_sources: Dict[str, Set[str]] = field(default_factory=dict)
+    gateways: List[str] = field(default_factory=list)
+    vlans: Set[int] = field(default_factory=set)
+    ipv6_addrs: Set[str] = field(default_factory=set)
+    hostname: Optional[str] = None
+    model: Optional[str] = None
+    firmware: Optional[str] = None
+    ssid: Optional[str] = None
+    uptime: Optional[int] = None
+    ubdp_default: Optional[bool] = None
+    ubdp_dhcp: Optional[bool] = None
+    dhcp_seen: bool = False
+    dhcp_requested_ip: Optional[str] = None
+    dhcp_vendor_class: Optional[str] = None
+    dns_queries: Set[str] = field(default_factory=set)
+    protocols: Set[str] = field(default_factory=set)
+    packets: int = 0
+    first_seen: float = field(default_factory=time.time)
+    last_seen: float = field(default_factory=time.time)
+
+    def add_ip(self, ip: str, source: str) -> bool:
+        if not is_usable_ipv4(ip):
+            return False
+        is_new = ip not in self.ips
+        if is_new:
+            self.ips.append(ip)
+        self.ip_sources.setdefault(ip, set()).add(source)
+        return is_new
+
+    def add_gateway(self, ip: str) -> None:
+        if not is_usable_ipv4(ip):
+            return
+        if ip not in self.ips and ip not in self.gateways:
+            self.gateways.append(ip)
+
+    def diagnose(self) -> Tuple[str, str, str]:
+        """
+        Devuelve (nivel, titulo_estado, explicacion).
+        nivel: 'default' | 'configured' | 'waiting'
+        """
+        non_default_ips = [
+            ip for ip in self.ips
+            if ip != "192.168.1.20" and not ip.startswith("169.254.")
+        ]
+        has_default_ip = "192.168.1.20" in self.ips
+        vlan_list = sorted(self.vlans)
+
+        # 1. UBDP confirma que NO está de fábrica (adoptado/configurado)
+        if self.ubdp_default is False:
+            reasons = ["UBDP indica equipo ya adoptado/configurado (default=no)"]
+            if non_default_ips:
+                reasons.append(f"IP: {', '.join(non_default_ips)}")
+            elif has_default_ip:
+                reasons.append("está en IP fallback 192.168.1.20 pero sigue adoptado")
+            if vlan_list:
+                reasons.append(f"VLAN: {', '.join(map(str, vlan_list))}")
+            return ("configured", "NO FORMATEADO (Ya configurado / adoptado)", " | ".join(reasons))
+
+        # 2. Tiene IP distinta a 192.168.1.20 (ej. 172.x.x.x, 10.x.x.x, etc.)
+        if non_default_ips:
+            reasons = [f"IP previa/estática detectada ({', '.join(non_default_ips)}) ≠ 192.168.1.20"]
+            if self.gateways:
+                reasons.append(f"buscando gateway {', '.join(self.gateways[:2])}")
+            if vlan_list:
+                reasons.append(f"VLAN: {', '.join(map(str, vlan_list))}")
+            return ("configured", "NO FORMATEADO (Tiene configuración previa)", " | ".join(reasons))
+
+        # 3. Tráfico con VLAN de gestión etiquetada (802.1Q)
+        if vlan_list:
+            return (
+                "configured",
+                "NO FORMATEADO (Tiene VLAN configurada)",
+                f"Tráfico etiquetado en VLAN {', '.join(map(str, vlan_list))} (un AP de fábrica no usa VLAN)",
+            )
+
+        # 4. UBDP confirma estado de fábrica
+        if self.ubdp_default is True:
+            extra = "IP por defecto 192.168.1.20" if has_default_ip else "confirmado por protocolo UBDP"
+            return ("default", "FORMATEADO / DE FÁBRICA", extra)
+
+        # 5. IP fallback oficial de UniFi (192.168.1.20)
+        if has_default_ip:
+            return (
+                "default",
+                "FORMATEADO / DE FÁBRICA (IP por defecto)",
+                "Anuncia IP fallback 192.168.1.20 de UniFi (sin VLAN ni IP previa)",
+            )
+
+        # 6. Pidió una IP específica por DHCP que no es de fábrica
+        if self.dhcp_requested_ip and self.dhcp_requested_ip != "192.168.1.20":
+            return (
+                "configured",
+                "PROBABLEMENTE NO FORMATEADO",
+                f"Solicitó por DHCP su IP previa ({self.dhcp_requested_ip})",
+            )
+
+        # 7. Aún sin IPv4 (arrancando / esperando DHCP)
+        if self.dhcp_seen:
+            return (
+                "waiting",
+                "ESPERANDO IP (Pidiendo DHCP...)",
+                "Si está formateado y no hay DHCP en el PC, tomará 192.168.1.20 en ~30-60s",
+            )
+        return (
+            "waiting",
+            "DETECTADO — ESPERANDO IP...",
+            "Tráfico L2/IPv6 recibido; esperando anuncio ARP / UBDP / IPv4",
+        )
+
+
+# ---------------------------------------------------------------------------
+# Sonda activa UBDP (UDP 10001) en segundo plano
+# ---------------------------------------------------------------------------
+def ubdp_probe_loop(iface: str, stop_event: threading.Event) -> None:
+    payloads = [
+        b"\x01\x00\x00\x00",  # UBNT Discovery v1
+        b"\x02\x06\x00\x00",  # UBNT Discovery v2
+    ]
+    targets = [
+        ("255.255.255.255", 10001),
+        ("233.89.188.1", 10001),
+    ]
+    while not stop_event.is_set():
+        link = get_interface_link_info(iface)
+        if link["carrier"]:
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                sock.settimeout(0.5)
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, iface.encode("utf-8") + b"\x00")
+                except OSError:
+                    # Sin root SO_BINDTODEVICE falla; solo enviamos si el SO tiene ruta
+                    pass
+                for target in targets:
+                    for payload in payloads:
+                        try:
+                            sock.sendto(payload, target)
+                        except OSError:
+                            pass
+                sock.close()
+            except OSError:
+                pass
+        stop_event.wait(5.0)
+
+
+# ---------------------------------------------------------------------------
+# Motor principal
+# ---------------------------------------------------------------------------
+class UnifiScanner:
+    def __init__(
+        self,
+        iface: str,
+        oui_db: Dict[str, str],
+        once: bool = False,
+        bell: bool = True,
+        verbose: bool = False,
+    ) -> None:
+        self.iface = iface
+        self.oui_db = oui_db
+        self.once = once
+        self.bell = bell
+        self.verbose = verbose
+
+        self.local_mac = get_interface_mac(iface)
+        self.devices: Dict[str, DetectedDevice] = {}
+        self.events: deque[str] = deque(maxlen=8)
+        self.lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.start_time = time.time()
+        self.total_packets = 0
+        self.last_carrier: Optional[bool] = None
+        self.tshark_proc: Optional[subprocess.Popen[str]] = None
+        self.tshark_error: Optional[str] = None
+        self.found_once = False
+
+    def log_event(self, msg: str) -> None:
+        ts = time.strftime("%H:%M:%S")
+        self.events.append(f"[{ts}] {msg}")
+
+    def ring_bell(self) -> None:
+        if self.bell and sys.stdout.isatty():
+            sys.stdout.write("\a")
+            sys.stdout.flush()
+
+    def lookup_vendor(self, mac: str) -> Tuple[str, bool]:
+        oui = mac.replace(":", "").upper()[:6]
+        vendor = self.oui_db.get(oui, "Desconocido")
+        is_ubnt = oui in UBIQUITI_OUIS_EXTRA or "ubiquiti" in vendor.lower()
+        return vendor, is_ubnt
+
+    def get_or_create_device(self, mac: str) -> Tuple[DetectedDevice, bool]:
+        dev = self.devices.get(mac)
+        if dev is not None:
+            return dev, False
+        vendor, is_ubnt = self.lookup_vendor(mac)
+        dev = DetectedDevice(mac=mac, vendor=vendor, is_ubiquiti=is_ubnt)
+        self.devices[mac] = dev
+        return dev, True
+
+    def process_tshark_line(self, line: str) -> None:
+        cols = line.rstrip("\r\n").split("\t")
+        if len(cols) < len(TSHARK_FIELDS):
+            cols.extend([""] * (len(TSHARK_FIELDS) - len(cols)))
+
+        f = dict(zip(TSHARK_FIELDS, cols))
+
+        # Determinar MAC origen
+        raw_mac = f["eth.src"] or f["arp.src.hw_mac"] or f["ubdp.mac"].split(",")[0]
+        mac = normalize_mac(raw_mac)
+        if not mac:
+            return
+        if self.local_mac and mac == self.local_mac:
+            return
+
+        now = time.time()
+        alert_needed = False
+
+        with self.lock:
+            self.total_packets += 1
+            dev, is_new_dev = self.get_or_create_device(mac)
+            dev.packets += 1
+            dev.last_seen = now
+
+            if is_new_dev:
+                tag = "Ubiquiti/UniFi" if dev.is_ubiquiti else dev.vendor
+                self.log_event(f"Nuevo dispositivo detectado: {mac.upper()} ({tag})")
+                alert_needed = True
+
+            # VLAN 802.1Q
+            if f["vlan.id"]:
+                for v in f["vlan.id"].split(","):
+                    v = v.strip()
+                    if v.isdigit():
+                        vid = int(v)
+                        if vid not in dev.vlans:
+                            dev.vlans.add(vid)
+                            self.log_event(f"VLAN 802.1Q detectada en {mac.upper()}: VLAN {vid}")
+
+            # ARP
+            arp_src_ip = f["arp.src.proto_ipv4"].split(",")[0].strip()
+            arp_dst_ip = f["arp.dst.proto_ipv4"].split(",")[0].strip()
+            if arp_src_ip or arp_dst_ip:
+                dev.protocols.add("ARP")
+                if arp_src_ip and is_usable_ipv4(arp_src_ip):
+                    if dev.add_ip(arp_src_ip, "ARP"):
+                        self.log_event(f"IP detectada por ARP: {arp_src_ip} ({mac.upper()})")
+                        alert_needed = True
+                if arp_dst_ip and is_usable_ipv4(arp_dst_ip) and arp_dst_ip != arp_src_ip:
+                    if arp_dst_ip not in dev.gateways:
+                        dev.add_gateway(arp_dst_ip)
+                        self.log_event(f"ARP desde {mac.upper()} preguntando por {arp_dst_ip}")
+
+            # IPv4 genérico
+            ip_src = f["ip.src"].split(",")[0].strip()
+            if ip_src and is_usable_ipv4(ip_src):
+                dev.protocols.add("IPv4")
+                if dev.add_ip(ip_src, "IPv4"):
+                    self.log_event(f"IP detectada en paquete IPv4: {ip_src} ({mac.upper()})")
+                    alert_needed = True
+
+            # IPv6
+            ipv6_src = f["ipv6.src"].split(",")[0].strip()
+            if ipv6_src and ipv6_src != "::":
+                dev.protocols.add("IPv6")
+                dev.ipv6_addrs.add(ipv6_src)
+
+            # DHCP
+            dhcp_req_ip = f["dhcp.option.requested_ip_address"].split(",")[0].strip()
+            dhcp_host = f["dhcp.option.hostname"].split(",")[0].strip()
+            dhcp_vci = f["dhcp.option.vendor_class_id"].split(",")[0].strip()
+            udp_sport = f["udp.srcport"].split(",")[0].strip()
+            udp_dport = f["udp.dstport"].split(",")[0].strip()
+
+            if (udp_sport == "68" and udp_dport == "67") or dhcp_req_ip or dhcp_host or dhcp_vci:
+                dev.protocols.add("DHCP")
+                if not dev.dhcp_seen:
+                    dev.dhcp_seen = True
+                    self.log_event(f"DHCP Discover/Request desde {mac.upper()}")
+                if dhcp_req_ip and is_usable_ipv4(dhcp_req_ip):
+                    if dev.dhcp_requested_ip != dhcp_req_ip:
+                        dev.dhcp_requested_ip = dhcp_req_ip
+                        self.log_event(f"DHCP solicitó IP previa: {dhcp_req_ip}")
+                if dhcp_host and not dev.hostname:
+                    dev.hostname = dhcp_host
+                if dhcp_vci:
+                    dev.dhcp_vendor_class = dhcp_vci
+                    if "ubnt" in dhcp_vci.lower() or "unifi" in dhcp_vci.lower():
+                        dev.is_ubiquiti = True
+                        if dev.vendor == "Desconocido":
+                            dev.vendor = "Ubiquiti Networks"
+
+            # DNS
+            dns_q = f["dns.qry.name"].split(",")[0].strip()
+            if dns_q:
+                dev.protocols.add("DNS")
+                if dns_q not in dev.dns_queries:
+                    dev.dns_queries.add(dns_q)
+                    if "unifi" in dns_q.lower():
+                        dev.is_ubiquiti = True
+                        self.log_event(f"Consulta DNS '{dns_q}' desde {mac.upper()}")
+
+            # LLDP
+            lldp_name = f["lldp.tlv.system.name"].split(",")[0].strip()
+            lldp_desc = f["lldp.tlv.system.desc"].split(",")[0].strip()
+            lldp_ip = f["lldp.mgn.addr.ip4"].split(",")[0].strip()
+            if lldp_name or lldp_desc or lldp_ip:
+                dev.protocols.add("LLDP")
+                if lldp_name and not dev.hostname:
+                    dev.hostname = lldp_name
+                if lldp_desc:
+                    if not dev.model:
+                        dev.model = lldp_desc[:60]
+                    if any(k in lldp_desc.lower() for k in ("ubnt", "unifi", "ubiquiti", "uap")):
+                        dev.is_ubiquiti = True
+                if lldp_ip and is_usable_ipv4(lldp_ip):
+                    if dev.add_ip(lldp_ip, "LLDP"):
+                        self.log_event(f"IP detectada por LLDP: {lldp_ip} ({mac.upper()})")
+                        alert_needed = True
+
+            # UBDP (Ubiquiti Discovery Protocol - UDP 10001)
+            is_ubdp = bool(
+                f["ubdp.mac"] or f["ubdp.ip"] or f["ubdp.model"] or f["ubdp.product"]
+                or f["ubdp.hostname"] or f["ubdp.firmware"] or f["ubdp.default"]
+                or udp_sport == "10001" or udp_dport == "10001"
+            )
+            if is_ubdp:
+                dev.protocols.add("UBDP")
+                dev.is_ubiquiti = True
+                if dev.vendor == "Desconocido":
+                    dev.vendor = "Ubiquiti Networks"
+
+                for u_ip in f["ubdp.ip"].split(","):
+                    u_ip = u_ip.strip()
+                    if u_ip and is_usable_ipv4(u_ip):
+                        if dev.add_ip(u_ip, "UBDP"):
+                            self.log_event(f"IP detectada por UBDP: {u_ip} ({mac.upper()})")
+                            alert_needed = True
+
+                if f["ubdp.hostname"]:
+                    dev.hostname = f["ubdp.hostname"].split(",")[0].strip()
+                model = f["ubdp.model"].split(",")[0].strip() or f["ubdp.product"].split(",")[0].strip()
+                if model:
+                    dev.model = model
+                fw = f["ubdp.firmware"].split(",")[0].strip() or f["ubdp.firmware_full"].split(",")[0].strip()
+                if fw:
+                    dev.firmware = fw
+                if f["ubdp.ssid"]:
+                    dev.ssid = f["ubdp.ssid"].split(",")[0].strip()
+                if f["ubdp.uptime"]:
+                    try:
+                        dev.uptime = int(f["ubdp.uptime"].split(",")[0].strip())
+                    except ValueError:
+                        pass
+                if f["ubdp.default"]:
+                    raw_def = f["ubdp.default"].split(",")[0].strip().lower()
+                    if raw_def in ("true", "1"):
+                        dev.ubdp_default = True
+                    elif raw_def in ("false", "0"):
+                        dev.ubdp_default = False
+                if f["ubdp.dhcp_client"]:
+                    raw_dhcp = f["ubdp.dhcp_client"].split(",")[0].strip().lower()
+                    if raw_dhcp in ("true", "1"):
+                        dev.ubdp_dhcp = True
+                    elif raw_dhcp in ("false", "0"):
+                        dev.ubdp_dhcp = False
+
+                # Fallback parser sobre payload crudo UDP 10001
+                if f["udp.payload"]:
+                    parsed = parse_ubdp_raw_tlv(f["udp.payload"])
+                    for p_ip in parsed.get("ips", []):  # type: ignore[union-attr]
+                        if dev.add_ip(str(p_ip), "UBDP"):
+                            self.log_event(f"IP detectada por UBDP: {p_ip} ({mac.upper()})")
+                            alert_needed = True
+                    if not dev.hostname and parsed.get("hostname"):
+                        dev.hostname = str(parsed["hostname"])
+                    if not dev.model:
+                        dev.model = str(parsed.get("model_full") or parsed.get("model_short") or "") or None
+                    if not dev.firmware:
+                        dev.firmware = str(parsed.get("firmware_short") or parsed.get("firmware_full") or "") or None
+                    if dev.uptime is None and isinstance(parsed.get("uptime"), int):
+                        dev.uptime = int(parsed["uptime"])  # type: ignore[arg-type]
+                    if dev.ubdp_default is None and isinstance(parsed.get("default"), bool):
+                        dev.ubdp_default = bool(parsed["default"])
+                    if dev.ubdp_dhcp is None and isinstance(parsed.get("dhcp_client"), bool):
+                        dev.ubdp_dhcp = bool(parsed["dhcp_client"])
+
+            # Modo --once: salir automáticamente cuando tengamos MAC + IP de un AP
+            if self.once and dev.ips:
+                self.found_once = True
+                self.stop_event.set()
+
+        if alert_needed:
+            self.ring_bell()
+
+    def capture_loop(self) -> None:
+        cmd = [
+            "tshark",
+            "-i", self.iface,
+            "-l",  # line buffered
+            "-n",  # no name resolution
+            "-Q",  # quiet stderr banner
+            "-T", "fields",
+            "-E", "separator=\t",
+            "-E", "occurrence=a",
+            "-E", "aggregator=,",
+        ]
+        if self.local_mac:
+            cmd.extend(["-f", f"not ether src {self.local_mac}"])
+        for field_name in TSHARK_FIELDS:
+            cmd.extend(["-e", field_name])
+
+        try:
+            self.tshark_proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+        except FileNotFoundError:
+            self.tshark_error = "No se encontró 'tshark' en el sistema. Instálalo con: sudo dnf install wireshark-cli"
+            self.stop_event.set()
+            return
+        except OSError as exc:
+            self.tshark_error = f"Error al iniciar tshark: {exc}"
+            self.stop_event.set()
+            return
+
+        assert self.tshark_proc.stdout is not None
+        assert self.tshark_proc.stderr is not None
+
+        def read_stderr() -> None:
+            assert self.tshark_proc is not None and self.tshark_proc.stderr is not None
+            err_lines = []
+            for err_line in self.tshark_proc.stderr:
+                stripped = err_line.strip()
+                if stripped:
+                    err_lines.append(stripped)
+            if err_lines and not self.stop_event.is_set():
+                joined = " | ".join(err_lines)
+                if "permission" in joined.lower() or "permiso" in joined.lower():
+                    self.tshark_error = (
+                        f"Sin permisos para capturar en {self.iface}. "
+                        "Asegúrate de estar en el grupo 'wireshark' o ejecuta con sudo."
+                    )
+                else:
+                    self.tshark_error = f"tshark: {joined}"
+
+        stderr_thread = threading.Thread(target=read_stderr, daemon=True)
+        stderr_thread.start()
+
+        try:
+            for line in self.tshark_proc.stdout:
+                if self.stop_event.is_set():
+                    break
+                if line.strip():
+                    self.process_tshark_line(line)
+        except Exception:
+            pass
+        finally:
+            if self.tshark_proc and self.tshark_proc.poll() is None:
+                self.tshark_proc.terminate()
+                try:
+                    self.tshark_proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    self.tshark_proc.kill()
+            stderr_thread.join(timeout=1)
+            if not self.stop_event.is_set():
+                self.stop_event.set()
+
+    def render_screen(self, final: bool = False) -> str:
+        link = get_interface_link_info(self.iface)
+        elapsed = int(time.time() - self.start_time)
+        spinner = "|/-\\"[int(time.time() * 4) % 4]
+
+        # Registrar cambios de estado físico del cable
+        carrier_now = bool(link["carrier"])
+        if self.last_carrier is not None and carrier_now != self.last_carrier:
+            if carrier_now:
+                spd = f" ({link['speed_label']})" if link["speed_label"] else ""
+                self.log_event(f"⚡ Enlace físico ACTIVO en {self.iface}{spd}")
+            else:
+                self.log_event(f"🔌 Enlace físico caído en {self.iface} (cable/PoE desconectado)")
+        self.last_carrier = carrier_now
+
+        lines: List[str] = []
+        width = min(shutil.get_terminal_size((84, 24)).columns, 96)
+        sep = "─" * max(50, width - 2)
+
+        # Cabecera
+        title = "  BUSCAR UNIFI — Detector de AP Ubiquiti por LAN  "
+        lines.append(c(f"┌{sep}┐", CYAN))
+        lines.append(c(f"│{title.center(len(sep))}│", f"{CYAN};{BOLD}"))
+        lines.append(c(f"└{sep}┘", CYAN))
+
+        # Estado de la interfaz
+        if not link["exists"]:
+            link_str = c(f"ERROR: interfaz '{self.iface}' no existe", f"{RED};{BOLD}")
+        elif not link["admin_up"]:
+            link_str = c("INTERFAZ DESACTIVADA (admin DOWN)", f"{RED};{BOLD}")
+        elif carrier_now:
+            spd = f" [{link['speed_label']}]" if link["speed_label"] else ""
+            link_str = c(f"● ENLACE ACTIVO{spd}", f"{GREEN};{BOLD}")
+        else:
+            link_str = c("○ SIN ENLACE FÍSICO (revisa cable LAN / PoE / encendido del AP)", f"{YELLOW};{BOLD}")
+
+        local_mac_str = self.local_mac.upper() if self.local_mac else "?"
+        lines.append(f"  {c('Interfaz:', BOLD)} {c(self.iface, CYAN)}  (MAC PC: {c(local_mac_str, DIM)})")
+        lines.append(f"  {c('Enlace:  ', BOLD)} {link_str}")
+
+        if not final:
+            status_run = (
+                f"{spinner} Modo escucha activo  •  Tiempo: {format_uptime(elapsed)}  •  "
+                f"Paquetes del AP: {self.total_packets}  •  Ctrl+C para detener"
+            )
+            lines.append(f"  {c('Estado:  ', BOLD)} {c(status_run, DIM)}")
+        else:
+            lines.append(
+                f"  {c('Resumen: ', BOLD)} Escucha finalizada tras {format_uptime(elapsed)} "
+                f"({self.total_packets} paquetes capturados)"
+            )
+
+        lines.append("")
+
+        # Dispositivos detectados
+        with self.lock:
+            devices_snapshot = sorted(
+                self.devices.values(),
+                key=lambda d: (not d.is_ubiquiti, not bool(d.ips), d.first_seen),
+            )
+            events_snapshot = list(self.events)
+
+        if not devices_snapshot:
+            lines.append(c(f"  ┌{sep[2:]}┐", DIM))
+            if carrier_now:
+                lines.append(f"  │  {c('Esperando paquetes del AP UniFi...', YELLOW + ';' + BOLD)}")
+                lines.append(f"  │  {c('Escuchando: UBDP (UDP 10001), ARP, DHCP, LLDP, IPv4/IPv6 y VLAN 802.1Q', DIM)}")
+                lines.append(f"  │  {c('Tip: si el AP acaba de encender, puede tardar 20-60s en anunciar su IP.', DIM)}")
+            else:
+                lines.append(f"  │  {c('Conecta el cable LAN del inyector PoE (con el AP encendido) al PC.', YELLOW)}")
+                lines.append(f"  │  {c('Apenas detecte enlace, identificará automáticamente MAC, IP y estado.', DIM)}")
+            lines.append(c(f"  └{sep[2:]}┘", DIM))
+        else:
+            for idx, dev in enumerate(devices_snapshot, start=1):
+                level, diag_title, diag_reason = dev.diagnose()
+                if level == "default":
+                    badge = c(f" {diag_title} ", BG_GREEN)
+                    border_col = GREEN
+                elif level == "configured":
+                    badge = c(f" {diag_title} ", BG_RED)
+                    border_col = RED
+                else:
+                    badge = c(f" {diag_title} ", BG_YELLOW)
+                    border_col = YELLOW
+
+                header_tag = "AP UBIQUITI / UNIFI" if dev.is_ubiquiti else f"DISPOSITIVO ({dev.vendor})"
+                lines.append(c(f"  ╔══ #{idx} {header_tag} {'═' * max(4, len(sep) - len(header_tag) - 10)}", f"{border_col};{BOLD}"))
+                lines.append(f"  {c('║', border_col)}  {c('ESTADO:    ', BOLD)} {badge}")
+                lines.append(f"  {c('║', border_col)}  {c('Motivo:    ', BOLD)} {diag_reason}")
+                lines.append(f"  {c('║', border_col)}  {c('MAC:       ', BOLD)} {c(dev.mac.upper(), BOLD + ';' + CYAN)}   ({dev.vendor})")
+
+                if dev.ips:
+                    ip_parts = []
+                    for ip in dev.ips:
+                        srcs = "/".join(sorted(dev.ip_sources.get(ip, set())))
+                        ip_color = GREEN if ip == "192.168.1.20" else f"{RED};{BOLD}"
+                        ip_parts.append(f"{c(ip, ip_color)} {c(f'[{srcs}]', DIM)}")
+                    lines.append(f"  {c('║', border_col)}  {c('IP:        ', BOLD)} {', '.join(ip_parts)}")
+                else:
+                    lines.append(f"  {c('║', border_col)}  {c('IP:        ', BOLD)} {c('Aún sin IPv4 (escuchando...)', YELLOW)}")
+
+                if dev.model or dev.hostname:
+                    info_bits = []
+                    if dev.model:
+                        info_bits.append(f"Modelo: {c(dev.model, WHITE + ';' + BOLD)}")
+                    if dev.hostname:
+                        info_bits.append(f"Nombre: {c(dev.hostname, WHITE + ';' + BOLD)}")
+                    lines.append(f"  {c('║', border_col)}  {c('Equipo:    ', BOLD)} {'  |  '.join(info_bits)}")
+
+                if dev.firmware or dev.uptime is not None:
+                    fw_bits = []
+                    if dev.firmware:
+                        fw_bits.append(f"Firmware: {dev.firmware}")
+                    if dev.uptime is not None:
+                        fw_bits.append(f"Uptime: {format_uptime(dev.uptime)}")
+                    lines.append(f"  {c('║', border_col)}  {c('Sistema:   ', BOLD)} {'  |  '.join(fw_bits)}")
+
+                if dev.gateways:
+                    lines.append(f"  {c('║', border_col)}  {c('Gateway:   ', BOLD)} Buscando {', '.join(dev.gateways[:4])} (ARP)")
+
+                if dev.vlans:
+                    v_str = ", ".join(str(v) for v in sorted(dev.vlans))
+                    lines.append(f"  {c('║', border_col)}  {c('VLAN:      ', BOLD)} {c(f'VLAN {v_str} (802.1Q)', RED + ';' + BOLD)}")
+
+                if dev.ubdp_dhcp is not None:
+                    modo_ip = "DHCP" if dev.ubdp_dhcp else "IP Estática"
+                    lines.append(f"  {c('║', border_col)}  {c('Modo IP:   ', BOLD)} {modo_ip}")
+
+                protos = ", ".join(sorted(dev.protocols)) or "L2"
+                ago = int(time.time() - dev.last_seen)
+                ago_str = "ahora" if ago <= 1 else f"hace {ago}s"
+                lines.append(
+                    f"  {c('║', border_col)}  {c('Actividad: ', DIM)} "
+                    f"{c(f'{dev.packets} paquetes ({protos}) • último: {ago_str}', DIM)}"
+                )
+                lines.append(c(f"  ╚{'═' * (len(sep) - 2)}", border_col))
+                lines.append("")
+
+        # Registro de eventos recientes
+        if events_snapshot:
+            lines.append(f"  {c('Eventos recientes:', BOLD)}")
+            for ev in events_snapshot[-6:]:
+                lines.append(f"    {c('›', CYAN)} {ev}")
+            lines.append("")
+
+        return "\n".join(lines)
+
+    def run(self) -> int:
+        # Manejar Ctrl+C y SIGTERM limpiamente
+        def handle_signal(_signum: int, _frame: object) -> None:
+            self.stop_event.set()
+
+        signal.signal(signal.SIGINT, handle_signal)
+        signal.signal(signal.SIGTERM, handle_signal)
+
+        # Iniciar captura pasiva con tshark
+        cap_thread = threading.Thread(target=self.capture_loop, daemon=True)
+        cap_thread.start()
+
+        # Iniciar sondas activas UBDP
+        probe_thread = threading.Thread(target=ubdp_probe_loop, args=(self.iface, self.stop_event), daemon=True)
+        probe_thread.start()
+
+        is_tty = sys.stdout.isatty()
+        if is_tty:
+            # Limpiar pantalla y ocultar cursor
+            sys.stdout.write("\033[?25l\033[2J\033[H")
+            sys.stdout.flush()
+
+        try:
+            last_non_tty_print = 0.0
+            while not self.stop_event.is_set():
+                if is_tty:
+                    output = self.render_screen(final=False)
+                    sys.stdout.write("\033[H\033[J" + output + "\n")
+                    sys.stdout.flush()
+                else:
+                    now = time.time()
+                    if now - last_non_tty_print >= 3.0:
+                        print(self.render_screen(final=False), flush=True)
+                        last_non_tty_print = now
+                self.stop_event.wait(0.4)
+        finally:
+            self.stop_event.set()
+            if self.tshark_proc and self.tshark_proc.poll() is None:
+                self.tshark_proc.terminate()
+            cap_thread.join(timeout=2)
+            if is_tty:
+                sys.stdout.write("\033[?25h\033[H\033[J")
+                sys.stdout.flush()
+
+        if self.tshark_error:
+            print(c(f"\n[ERROR] {self.tshark_error}\n", f"{RED};{BOLD}"), file=sys.stderr)
+            return 1
+
+        print(self.render_screen(final=True))
+        return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="buscar unifi",
+        description=(
+            "Escucha el puerto Ethernet (LAN) en tiempo real para identificar un AP "
+            "Ubiquiti UniFi conectado directo al PC (MAC, IP, VLAN, modelo y si está formateado)."
+        ),
+        epilog="Usa 'buscar unifi --info' para ver la guía detallada de funciones especiales.",
+    )
+    parser.add_argument(
+        "--info",
+        action="store_true",
+        help="Mostrar guía completa de funciones especiales, protocolos y estados.",
+    )
+    parser.add_argument(
+        "-i", "--interfaz",
+        dest="iface",
+        help="Interfaz de red a escuchar (por defecto: detecta Ethernet automáticamente).",
+    )
+    parser.add_argument(
+        "-1", "--once", "--salir",
+        dest="once",
+        action="store_true",
+        help="Detenerse automáticamente apenas detecte la MAC e IP del AP.",
+    )
+    parser.add_argument(
+        "--sin-sonido", "--no-bell",
+        dest="no_bell",
+        action="store_true",
+        help="Desactivar el pitido de terminal al detectar un AP o su IP.",
+    )
+    parser.add_argument(
+        "-l", "--listar",
+        dest="list_ifaces",
+        action="store_true",
+        help="Listar las interfaces Ethernet detectadas y salir.",
+    )
+    parser.add_argument(
+        "-V", "--version",
+        action="version",
+        version=f"buscar-unifi {__version__}",
+        help="Mostrar la versión de la herramienta y salir.",
+    )
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    raw_args = sys.argv[1:] if argv is None else list(argv)
+    # Permitir también 'buscar unifi info' sin guiones
+    if raw_args and raw_args[0].lower() == "info":
+        print_info()
+        return 0
+
+    parser = build_parser()
+    args = parser.parse_args(raw_args)
+
+    if args.info:
+        print_info()
+        return 0
+
+    if args.list_ifaces:
+        wired = list_wired_interfaces()
+        if not wired:
+            print("No se encontraron interfaces Ethernet cableadas.")
+            return 1
+        print("Interfaces Ethernet detectadas:")
+        for iface in wired:
+            info = get_interface_link_info(iface)
+            mac = get_interface_mac(iface) or "?"
+            state = f"ACTIVO ({info['speed_label']})" if info["carrier"] else "SIN ENLACE"
+            print(f"  - {iface:15s} MAC: {mac.upper()}  [{state}]")
+        return 0
+
+    if not shutil.which("tshark"):
+        print(
+            c("[ERROR] No se encontró 'tshark'. Instálalo con: sudo dnf install wireshark-cli", RED),
+            file=sys.stderr,
+        )
+        return 1
+
+    iface = args.iface or auto_select_interface()
+    if not iface:
+        print(
+            c("[ERROR] No se detectó ninguna interfaz Ethernet cableada. Usa -i <interfaz> para indicar una.", RED),
+            file=sys.stderr,
+        )
+        return 1
+
+    if not (Path("/sys/class/net") / iface).exists():
+        print(c(f"[ERROR] La interfaz '{iface}' no existe.", RED), file=sys.stderr)
+        return 1
+
+    oui_db = load_oui_db()
+    scanner = UnifiScanner(
+        iface=iface,
+        oui_db=oui_db,
+        once=args.once,
+        bell=not args.no_bell,
+    )
+    return scanner.run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

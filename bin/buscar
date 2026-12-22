@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+UNIFI_BIN="$SCRIPT_DIR/buscar-unifi"
+
+if [[ ! -x "$UNIFI_BIN" ]]; then
+    UNIFI_BIN="$HOME/.local/bin/buscar-unifi"
+fi
+
+SUBCMD="${1:-}"
+
+case "$SUBCMD" in
+    unifi|UNIFI|ubnt|UBNT|ap|AP)
+        shift
+        exec "$UNIFI_BIN" "$@"
+        ;;
+    --info|info)
+        exec "$UNIFI_BIN" --info
+        ;;
+    -V|--version)
+        exec "$UNIFI_BIN" --version
+        ;;
+    -h|--help|"")
+        cat <<'EOF'
+Uso: buscar <herramienta> [opciones]
+
+Herramientas disponibles:
+  buscar unifi [opciones]   Escucha el puerto Ethernet (LAN) en modo continuo
+                            para identificar un AP Ubiquiti UniFi conectado al PC
+                            (MAC, IP, VLAN, modelo y si está formateado o no).
+
+Ayuda rápida:
+  buscar unifi --info       Guía completa de funciones especiales y protocolos
+  buscar unifi --help       Lista rápida de banderas disponibles
+  buscar unifi --listar     Ver interfaces Ethernet y estado de enlace
+EOF
+        exit 0
+        ;;
+    *)
+        echo "Subcomando desconocido: '$SUBCMD'" >&2
+        echo "Prueba con: buscar unifi  o  buscar unifi --info" >&2
+        exit 1
+        ;;
+esac
