@@ -48,7 +48,7 @@ sudo usermod -aG wireshark "$USER"
 ## Instalación
 
 ```bash
-git clone https://github.com/TU_USUARIO/buscar-unifi.git
+git clone https://github.com/FabianPalacios2512/buscar-unifi.git
 cd buscar-unifi
 ./install.sh
 ```
